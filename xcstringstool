@@ -1,0 +1,176 @@
+#!/usr/bin/env perl
+# Minimal xcstringstool replacement:
+#   xcstringstool compile [--dry-run] --output-directory DIR [-l LANG]... FILE.xcstrings
+use strict;
+use warnings;
+use JSON::PP;
+use File::Path qw(make_path);
+
+my $sub = @ARGV ? shift @ARGV : '';
+die "xcstringstool: unknown subcommand '$sub'\n"
+    unless $sub eq 'compile' || $sub eq 'generate-symbols';
+
+my ($dry, $outdir, $input) = (0, undef, undef);
+my @langs;
+while (@ARGV) {
+    my $a = shift @ARGV;
+    if    ($a eq '--dry-run')                        { $dry = 1 }
+    elsif ($a eq '--output-directory' || $a eq '-o')  { $outdir = shift @ARGV }
+    elsif ($a eq '-l' || $a eq '--language')          { push @langs, split /,/, (shift @ARGV // '') }
+    elsif ($a =~ /\A-/)                              { next }
+    else                                              { $input = $a }
+}
+die "xcstringstool: missing --output-directory\n" unless defined $outdir;
+die "xcstringstool: missing input file\n"         unless defined $input;
+die "xcstringstool: cannot read $input\n"         unless -f $input;
+
+my $name = $input;
+$name =~ s{\A.*/}{};
+$name =~ s{\.xcstrings\z}{};
+
+# `generate-symbols` only needs empty placeholder files: the app never refers
+# to the generated symbol namespaces (verified: no LocalizedStringResource.X).
+if ($sub eq 'generate-symbols') {
+    my @files;
+    for my $l (@langs) {
+        if    ($l eq 'swift') { push @files, "$outdir/GeneratedStringSymbols_$name.swift" }
+        elsif ($l eq 'objc')  { push @files, "$outdir/SCGeneratedStringSymbols_$name.h",
+                                              "$outdir/SCGeneratedStringSymbols_$name.m" }
+    }
+    if ($dry) { print "$_\n" for @files; exit 0 }
+    make_path($outdir);
+    for my $f (@files) {
+        open my $o, '>', $f or die "write $f: $!";
+        close $o;
+    }
+    exit 0;
+}
+
+open my $fh, '<:raw', $input or die "open $input: $!";
+my $doc = JSON::PP->new->utf8->decode(do { local $/; <$fh> });
+close $fh;
+
+my $strings = $doc->{strings} // {};
+
+my $source_lang = $doc->{sourceLanguage};
+my %want = @langs ? map { $_ => 1 } @langs : ();
+if (!@langs) {
+    for my $k (keys %$strings) {
+        my $locs = $strings->{$k}{localizations} // {};
+        for my $l (keys %$locs) {
+            my $loc = $locs->{$l};
+            my $unit = $loc->{stringUnit};
+            next unless $unit || $loc->{variations}{plural};
+            my $state = $unit ? ($unit->{state} // 'translated') : 'translated';
+            $want{$l} = 1 if $state ne 'new';
+            $want{$l} = 1 if $loc->{variations}{plural} && %{ $loc->{variations}{plural} };
+        }
+    }
+}
+my @lang_list = sort keys %want;
+
+sub plural_of {
+    my ($k, $l) = @_;
+    return $strings->{$k}{localizations}{$l}{variations}{plural};
+}
+
+my $any_plural = 0;
+for my $k (keys %$strings) {
+    my $locs = $strings->{$k}{localizations} // {};
+    for my $l (keys %$locs) { $any_plural = 1 if $locs->{$l}{variations}{plural} }
+}
+
+if ($dry) {
+    for my $l (@lang_list) {
+        print "$outdir/$l.lproj/$name.strings\n";
+        print "$outdir/$l.lproj/$name.stringsdict\n" if $any_plural;
+    }
+    exit 0;
+}
+
+sub xml_escape {
+    my $s = shift // '';
+    $s =~ s{&}{&amp;}g;
+    $s =~ s{<}{&lt;}g;
+    $s =~ s{>}{&gt;}g;
+    return $s;
+}
+
+# Renumber unpositioned printf specifiers (%@, %lld ...), leaving %% alone.
+sub positionalize {
+    my $s = shift // '';
+    my $n = 0;
+    $s =~ s{%((?:\d+\$)?)([-+ 0#]*)(\d*)(\.\d+)?(hh|h|ll|l|q|L|z|t|j)?([\@dDiuUxXoOfFeEgGaAcCsSp%])}{
+        my ($pos, $flags, $width, $prec, $len, $conv) = ($1 // '', $2 // '', $3 // '', $4 // '', $5 // '', $6);
+        my $out;
+        if ($conv eq '%')      { $out = '%%' }
+        elsif (length $pos)    { $out = '%' . $pos . $flags . $width . $prec . $len . $conv }
+        else {
+            $n++;
+            $out = '%' . $n . '$' . $flags . $width . $prec . $len . $conv;
+        }
+        $out;
+    }gex;
+    return $s;
+}
+
+# Conversion length modifier of the integer specifier that drives the plural rule.
+sub plural_value_type {
+    my $k = shift // '';
+    my $len = '';
+    if ($k =~ /%(?:\d+\$)?[-+ 0#]*\d*(?:\.\d+)?(hh|h|ll|l|q|L|z|t|j)?[dDiuU]/) {
+        $len = $1 // '';
+    }
+    return $len . 'd';
+}
+
+my $hdr = '<?xml version="1.0" encoding="UTF-8"?>' . "\n"
+        . '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' . "\n"
+        . '<plist version="1.0">' . "\n";
+
+for my $l (@lang_list) {
+    my $dir = "$outdir/$l.lproj";
+    make_path($dir);
+
+    open my $so, '>:encoding(UTF-8)', "$dir/$name.strings" or die "write $dir/$name.strings: $!";
+    print $so $hdr, "<dict>\n";
+    for my $k (sort keys %$strings) {
+        next if plural_of($k, $l);
+        my $unit = $strings->{$k}{localizations}{$l}{stringUnit};
+        my $state = $unit ? ($unit->{state} // 'translated') : undef;
+        my $value;
+        if ($unit && defined $unit->{value} && ($state // 'translated') ne 'new') {
+            $value = $unit->{value};
+        }
+        elsif (defined $source_lang && $l eq $source_lang) {
+            $value = $k;
+        }
+        next unless defined $value;
+        print $so "\t<key>", xml_escape($k), "</key>\n";
+        print $so "\t<string>", xml_escape(positionalize($value)), "</string>\n";
+    }
+    print $so "</dict>\n</plist>\n";
+    close $so;
+
+    next unless $any_plural;
+    open my $do, '>:encoding(UTF-8)', "$dir/$name.stringsdict" or die "write $dir/$name.stringsdict: $!";
+    print $do $hdr, "<dict>\n";
+    for my $k (sort keys %$strings) {
+        my $plural = plural_of($k, $l);
+        next unless $plural && %$plural;
+        print $do "\t<key>", xml_escape($k), "</key>\n\t<dict>\n";
+        print $do "\t\t<key>NSStringLocalizedFormatKey</key>\n\t\t<string>%#\@value\@</string>\n";
+        print $do "\t\t<key>value</key>\n\t\t<dict>\n";
+        print $do "\t\t\t<key>NSStringFormatSpecTypeKey</key>\n\t\t\t<string>NSStringPluralRuleType</string>\n";
+        print $do "\t\t\t<key>NSStringFormatValueTypeKey</key>\n\t\t\t<string>", plural_value_type($k), "</string>\n";
+        for my $cat (sort keys %$plural) {
+            my $v = $plural->{$cat}{stringUnit}{value};
+            next unless defined $v;
+            print $do "\t\t\t<key>", xml_escape($cat), "</key>\n";
+            print $do "\t\t\t<string>", xml_escape(positionalize($v)), "</string>\n";
+        }
+        print $do "\t\t</dict>\n\t</dict>\n";
+    }
+    print $do "</dict>\n</plist>\n";
+    close $do;
+}
