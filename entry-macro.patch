@@ -1,6 +1,6 @@
 --- a/Sources/OmniWM/UI/ShellDesktopEditorPage.swift
 +++ b/Sources/OmniWM/UI/ShellDesktopEditorPage.swift
-@@ -216,9 +216,16 @@
+@@ -218,9 +218,16 @@
  }
  
  extension EnvironmentValues {
@@ -20,17 +20,23 @@
      let action: (ShellDesktopEditor) async -> Void
 --- a/Sources/OmniWM/UI/StatusBar/StatusMenuPanelView.swift
 +++ b/Sources/OmniWM/UI/StatusBar/StatusMenuPanelView.swift
-@@ -86,12 +86,44 @@
+@@ -162,13 +162,53 @@
  }
  
  extension EnvironmentValues {
 -    @Entry var statusMenuFocus: FocusState<StatusMenuFocusItem?>.Binding?
+-    @Entry var statusMenuFocusHoveredItem = StatusMenuHoverFocusAction(handler: { _, _ in })
 -    @Entry var statusMenuControlHover = StatusMenuControlHoverAction(handler: { _ in })
 -    @Entry var statusMenuShowsFocusRing = false
 -    @Entry var statusMenuKeyboardUse = StatusMenuKeyboardUseAction(handler: {})
 +    var statusMenuFocus: FocusState<StatusMenuFocusItem?>.Binding? {
 +        get { self[StatusMenuFocusKey.self] }
 +        set { self[StatusMenuFocusKey.self] = newValue }
++    }
++
++    var statusMenuFocusHoveredItem: StatusMenuHoverFocusAction {
++        get { self[StatusMenuFocusHoveredItemKey.self] }
++        set { self[StatusMenuFocusHoveredItemKey.self] = newValue }
 +    }
 +
 +    var statusMenuControlHover: StatusMenuControlHoverAction {
@@ -52,6 +58,10 @@
 +private struct StatusMenuFocusKey: EnvironmentKey {
 +    // FocusState.Binding is not Sendable, so the default needs the escape hatch.
 +    nonisolated(unsafe) static let defaultValue: FocusState<StatusMenuFocusItem?>.Binding? = nil
++}
++
++private struct StatusMenuFocusHoveredItemKey: EnvironmentKey {
++    static let defaultValue = StatusMenuHoverFocusAction(handler: { _, _ in })
 +}
 +
 +private struct StatusMenuControlHoverKey: EnvironmentKey {
@@ -87,5 +97,5 @@
 +}
 +
  @MainActor
- final class StatusMenuHost {
-     private struct HostedPanel {
+ final class StatusMenuPanel: NonactivatingPanel {
+     var needsFocusSettlement = false

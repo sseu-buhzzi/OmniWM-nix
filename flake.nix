@@ -8,7 +8,7 @@
     # GhosttyKit.xcframework. Build a modified checkout with:
     #   nix build --override-input omniwm path:../OmniWM
     omniwm = {
-      url = "github:OmniNull/OmniWM";
+      url = "github:OmniNull/OmniWM?ref=v0.9.5";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
