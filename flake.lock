@@ -29,16 +29,15 @@
         ]
       },
       "locked": {
-        "lastModified": 1797159250,
-        "narHash": "sha256-uykHxL9ybsvsQ2M6qCYyXu/8cZBg46R2yw2LYg5UeQg=",
-        "owner": "OmniNull",
+        "lastModified": 1797609525,
+        "narHash": "sha256-KwqyKM1gCUSRcDA/sj0S+UqBfJP4o53J55/eEoIQKtQ=",
+        "owner": "sseu-buhzzi",
         "repo": "OmniWM",
-        "rev": "ecc0cf6defba0c9b7140f6967ea82deefc6a2e9c",
+        "rev": "263a1194dada903666b685054088783d0fc1c8cf",
         "type": "github"
       },
       "original": {
-        "owner": "OmniNull",
-        "ref": "v0.9.5",
+        "owner": "sseu-buhzzi",
         "repo": "OmniWM",
         "type": "github"
       }
