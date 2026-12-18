@@ -169,62 +169,130 @@
         '';
       };
 
-      packages.${system}.default = pkgs.stdenvNoCC.mkDerivation {
-        pname = "omniwm-build";
-        inherit
-          version
-          swiftpmDeps
-          nativeBuildInputs
-          buildInputs
-          ;
-        src = omniwm;
+      packages.${system} =
+        let
+          # Bare SwiftPM products: the executables, their resource bundle, and
+          # the NowPlaying dylib. MediaController loads the dylib from the
+          # executable's own directory when there is no .app around it, so all
+          # of them sit in $out/bin.
+          bare = pkgs.stdenvNoCC.mkDerivation {
+            pname = "omniwm";
+            inherit
+              version
+              swiftpmDeps
+              nativeBuildInputs
+              buildInputs
+              ;
+            src = omniwm;
 
-        # `@Entry` needs SwiftUI's SwiftUIMacros plugin, which ships only inside
-        # Xcode's platform directory (not in the snapshot toolchain, not in
-        # nixpkgs' apple-sdk). The patch expands those six entries into the
-        # EnvironmentKey boilerplate the macro generates.
-        patches = [ ./entry-macro.patch ];
+            # `@Entry` needs SwiftUI's SwiftUIMacros plugin, which ships only
+            # inside Xcode's platform directory (not in the snapshot toolchain,
+            # not in nixpkgs' apple-sdk). The patch expands those six entries
+            # into the EnvironmentKey boilerplate the macro generates.
+            patches = [ ./entry-macro.patch ];
 
-        # The Makefile's `build` target, without the Makefile. The phases are
-        # the standard nix ones; the bodies live in `phasesFile` so the devshell
-        # runs exactly the same code. The wrappers are subprocesses, though, so
-        # the SDK environment has to be exported by the phase itself.
-        configurePhase = ''
-          runHook preConfigure
+            # The Makefile's `build` target, without the Makefile. The phases
+            # are the standard nix ones; the bodies live in `phasesFile` so the
+            # devshell runs exactly the same code. The wrappers are
+            # subprocesses, though, so the SDK environment has to be exported by
+            # the phase itself.
+            configurePhase = ''
+              runHook preConfigure
 
-          # The nix source copy is read-only, and omniwmConfigurePhase links
-          # into it with `ln -fns`.
-          chmod -R u+w .
-          export HOME=$TMPDIR
+              # The nix source copy is read-only, and omniwmConfigurePhase links
+              # into it with `ln -fns`.
+              chmod -R u+w .
+              export HOME=$TMPDIR
 
-          ${exportSdkEnv}
-          '${omniwmConfigurePhase}/bin/omniwmConfigurePhase'
+              ${exportSdkEnv}
+              '${omniwmConfigurePhase}/bin/omniwmConfigurePhase'
 
-          runHook postConfigure
-        '';
+              runHook postConfigure
+            '';
 
-        buildPhase = ''
-          runHook preBuild
+            buildPhase = ''
+              runHook preBuild
 
-          ${exportSdkEnv}
-          '${omniwmBuildPhase}/bin/omniwmBuildPhase'
+              ${exportSdkEnv}
+              '${omniwmBuildPhase}/bin/omniwmBuildPhase'
 
-          runHook postBuild
-        '';
+              runHook postBuild
+            '';
 
-        installPhase = ''
-          runHook preInstall
+            installPhase = ''
+              runHook preInstall
 
-          ${exportSdkEnv}
-          BIN="$('${omniwmBuildPhase}/bin/omniwmBuildPhase' --show-bin-path)"
-          mkdir -p "$out/bin"
+              ${exportSdkEnv}
+              BIN="$('${omniwmBuildPhase}/bin/omniwmBuildPhase' --show-bin-path)"
+              mkdir -p "$out/bin"
 
-          cp "$BIN/OmniWM" "$BIN/omniwmctl" "$out/bin/"
-          cp -r "$BIN/OmniWM_OmniWM.bundle" "$out/bin/"
-          cp "$BIN/libOmniWMNowPlaying.dylib" "$out/bin/"
+              cp "$BIN/OmniWM" "$BIN/omniwmctl" "$out/bin/"
+              cp -r "$BIN/OmniWM_OmniWM.bundle" "$out/bin/"
+              cp "$BIN/libOmniWMNowPlaying.dylib" "$out/bin/"
 
-          runHook postInstall
-        '';
-      };
+              runHook postInstall
+            '';
+          };
+
+          # The Finder-launchable bundle, assembled the way
+          # Scripts/package-app.sh does it. Left unsigned: the Nix sandbox has
+          # no login-keychain access, so a local identity can only be applied
+          # afterwards by copying the .app out of the store and signing it.
+          app = pkgs.stdenvNoCC.mkDerivation {
+            pname = "omniwm-app";
+            inherit version;
+
+            dontUnpack = true;
+            dontConfigure = true;
+            dontBuild = true;
+            dontFixup = true;
+
+            installPhase = ''
+              runHook preInstall
+
+              APP="$out/Applications/OmniWM.app"
+              mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
+
+              cp '${bare}/bin/OmniWM' "$APP/Contents/MacOS/OmniWM"
+              cp '${bare}/bin/omniwmctl' "$APP/Contents/MacOS/omniwmctl"
+              cp '${omniwm}/Info.plist' "$APP/Contents/Info.plist"
+              cp '${omniwm}/Resources/AppIcon.icns' "$APP/Contents/Resources/AppIcon.icns"
+              cp -r '${bare}/bin/OmniWM_OmniWM.bundle' "$APP/Contents/Resources/"
+              cp '${bare}/bin/libOmniWMNowPlaying.dylib' "$APP/Contents/Frameworks/"
+
+              # The app resolves localizations from Contents/Resources/*.lproj;
+              # SwiftPM nests them in its resource bundle, so hoist them the way
+              # `localization.py package` does.
+              shopt -s nullglob
+              for lproj in '${bare}/bin/OmniWM_OmniWM.bundle/Contents/Resources/'*.lproj; do
+                cp -r "$lproj" "$APP/Contents/Resources/"
+              done
+
+              mkdir -p "$APP/Contents/Resources/Licenses"
+              cp '${omniwm}/Resources/Licenses/'*.txt "$APP/Contents/Resources/Licenses/"
+              cp '${omniwm}/Sources/OmniWMLuau/LICENSE.txt' '${omniwm}/Sources/OmniWMLuau/lua_LICENSE.txt' \
+                "$APP/Contents/Resources/Licenses/"
+
+              # `programs.omniwm` puts this package on PATH, so expose
+              # the executables in $out/bin as nixpkgs' omniwm package
+              # does. The activation signing step reads the entitlements
+              # from $out.
+              mkdir -p "$out/bin"
+              ln -s "$APP/Contents/MacOS/OmniWM" "$out/bin/OmniWM"
+              ln -s "$APP/Contents/MacOS/omniwmctl" "$out/bin/omniwmctl"
+              cp '${omniwm}/OmniWM.entitlements' "$out/OmniWM.entitlements"
+
+              runHook postInstall
+            '';
+          };
+
+        in
+        {
+          default = app;
+          inherit
+            bare
+            app
+            ;
+        };
     };
 }
