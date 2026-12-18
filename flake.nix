@@ -19,17 +19,32 @@
       system = "aarch64-darwin";
       pkgs = nixpkgs.legacyPackages.${system};
 
+      swift = pkgs.callPackage ./swift.nix { };
+
+      version = "unstable";
+
+      swiftpmDeps = (pkgs.fetchSwiftPMDeps.override { inherit swift; }) {
+        pname = "omniwm-deps";
+        inherit version;
+        src = omniwm;
+        hash = "sha256-dpmivricJDhetGHsCgygcrYiUmsMm3cCKnpT5B9LBcs=";
+      };
+
       # Direct tools of `make build`:
       #   Scripts/ghostty-preflight.sh -> lipo, shasum, awk, dirname
       #   swift build                  -> swift + swiftpm, git (dependency fetch)
-      tools = with pkgs; [
+      nativeBuildInputs = with pkgs; [
         swift
-        swiftpm
+        swiftPackages.swiftpmHook
+        darwin.binutils
         cctools
         perl
         git
         coreutils
         gawk
+      ];
+      buildInputs = with pkgs; [
+        apple-sdk_27
       ];
 
       ghosttykit = omniwm.packages.${system}.ghosttykit;
@@ -48,14 +63,15 @@
         export LIBRARY_PATH="$(./Scripts/ghostty-preflight.sh print-library-dir)''${LIBRARY_PATH:+:''${LIBRARY_PATH}}"
         export HOME=$TMPDIR
 
-        swift build --arch arm64
+        swift build --arch arm64 --disable-sandbox
 
         runHook postBuild
       '';
     in
     {
       devShells.${system}.default = pkgs.mkShellNoCC {
-        packages = tools;
+        packages = nativeBuildInputs;
+        inherit buildInputs;
       };
 
       # Equivalent to entering the devshell and running the build procedure.
@@ -63,11 +79,8 @@
       # network for its SwiftPM dependency.
       packages.${system}.default = pkgs.stdenvNoCC.mkDerivation {
         pname = "omniwm-build";
-        version = "unstable";
-
+        inherit version swiftpmDeps nativeBuildInputs buildInputs;
         src = omniwm;
-
-        nativeBuildInputs = tools;
 
         dontConfigure = true;
         buildPhase = buildScript;
