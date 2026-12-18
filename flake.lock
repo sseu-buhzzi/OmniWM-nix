@@ -1,0 +1,48 @@
+{
+  "nodes": {
+    "": {
+      "inputs": {
+        "nixpkgs": "/nixpkgs",
+        "omniwm": "/omniwm"
+      }
+    },
+    "/nixpkgs": {
+      "locked": {
+        "lastModified": 1796122893,
+        "narHash": "sha256-yWdn0ZJynCd2MH6Phnh4CBRNBgvkEQt07eGAvPh0yQ8=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "0239e8531fa85b5e6c75eb4bac462c20a9aae230",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "/omniwm": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796526018,
+        "narHash": "sha256-4B3tfxNWJchlKhFSjJGowNSCas0LQj5sOSt6w0vwA0s=",
+        "owner": "OmniNull",
+        "repo": "OmniWM",
+        "rev": "c6abee32c36e8a0f6a778c22fcfe6ec470acc338",
+        "type": "github"
+      },
+      "original": {
+        "owner": "OmniNull",
+        "repo": "OmniWM",
+        "type": "github"
+      }
+    }
+  },
+  "root": "",
+  "version": 7
+}
