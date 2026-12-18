@@ -1,5 +1,5 @@
 {
-  description = "Minimal OmniWM build flake: devshell and source build";
+  description = "Minimal OmniWM build flake: devshell and source build, and local signing";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
@@ -237,7 +237,8 @@
           # The Finder-launchable bundle, assembled the way
           # Scripts/package-app.sh does it. Left unsigned: the Nix sandbox has
           # no login-keychain access, so a local identity can only be applied
-          # afterwards by copying the .app out of the store and signing it.
+          # afterwards by `wrap-nix-app`, which copies the .app out of the store
+          # and signs it.
           app = pkgs.stdenvNoCC.mkDerivation {
             pname = "omniwm-app";
             inherit version;
@@ -286,12 +287,191 @@
             '';
           };
 
+          # Post-build signing step: the Nix sandbox cannot reach the login
+          # keychain, so signing with the local "OmniWM Dev" identity happens
+          # here, outside the derivation. Defaults to the `app` output above; an
+          # explicit .app path can still be passed as the first argument.
+          wrap-nix-app = pkgs.writeShellApplication {
+            name = "wrap-nix-app";
+            runtimeInputs = with pkgs; [
+              coreutils
+              gnugrep
+            ];
+            text = ''
+              # Copy the unsigned .app produced by `nix build .#app` out of the
+              # store, sign it with the local "OmniWM Dev" certificate and write
+              # ./OmniWM Dev.app in the current directory. It does not quit or
+              # launch OmniWM, and only replaces an existing bundle when
+              # OMNIWM_DEV_OVERWRITE=1.
+              #
+              # Nix cannot do this itself: its build sandbox has no access to
+              # the login keychain, so a keychain identity is unavailable inside
+              # the derivation, and an ad-hoc signature would make macOS drop
+              # every permission after each rebuild.
+              #
+              # Usage:
+              #   nix run .#wrap-nix-app [path/to/OmniWM.app]
+              #
+              # Environment:
+              #   OMNIWM_DEV_INSTALL_DIR: destination directory, default $PWD
+              #   OMNIWM_APP_NAME: app name and filename, default OmniWM Dev
+              #   OMNIWM_DEV_OVERWRITE: 1 to replace existing, default 0
+              #   OMNIWM_DEV_BUNDLE_ID: default com.barut.OmniWM.dev
+              #   OMNIWM_SIGNING_IDENTITY: default OmniWM Dev
+              #   OMNIWM_ALLOW_ADHOC: 1 to allow ad-hoc signing, default 0
+
+              APP_NAME="''${OMNIWM_APP_NAME:-OmniWM Dev}"
+              OVERWRITE="''${OMNIWM_DEV_OVERWRITE:-0}"
+              SRC_APP="''${1:-${app}/Applications/OmniWM.app}"
+              DEST_APP="''${OMNIWM_DEV_INSTALL_DIR:-$PWD}/$APP_NAME.app"
+              IDENTITY="''${OMNIWM_SIGNING_IDENTITY:-OmniWM Dev}"
+              BUNDLE_ID="''${OMNIWM_DEV_BUNDLE_ID:-com.barut.OmniWM.dev}"
+              ENTITLEMENTS='${app}/OmniWM.entitlements'
+
+              fail() {
+                echo "wrap-nix-app: $*" >&2
+                exit 1
+              }
+
+              [ -d "$SRC_APP" ] || fail "$SRC_APP is missing; run 'nix build .#app' first"
+              [ -x "$SRC_APP/Contents/MacOS/OmniWM" ] || fail "$SRC_APP is not an OmniWM app bundle"
+              [ -f "$ENTITLEMENTS" ] || fail "$ENTITLEMENTS is missing"
+
+              identities="$(/usr/bin/security find-identity -v -p codesigning 2>/dev/null || true)"
+              if grep -qF "$IDENTITY" <<<"$identities"; then
+                SIGN_IDENTITY="$IDENTITY"
+              elif [ "''${OMNIWM_ALLOW_ADHOC:-0}" = "1" ]; then
+                SIGN_IDENTITY="-"
+                echo "wrap-nix-app: no '$IDENTITY' certificate; signing ad-hoc, so permissions will not survive a rebuild" >&2
+              else
+                fail "no '$IDENTITY' code-signing certificate; run 'nix run .#setup-signing-cert' first"
+              fi
+
+              COPY_SRC=1
+              if [ -e "$DEST_APP" ]; then
+                if [ "$OVERWRITE" != "1" ]; then
+                  fail "$DEST_APP already exists; move or delete it first"
+                fi
+                if [ "$(realpath "$SRC_APP")" = "$(realpath "$DEST_APP")" ]; then
+                  COPY_SRC=0
+                  echo "wrap-nix-app: signing $DEST_APP in place"
+                else
+                  rm -rf "$DEST_APP"
+                fi
+              fi
+
+              if [ "$COPY_SRC" = "1" ]; then
+                echo "wrap-nix-app: copying $SRC_APP"
+                # ditto preserves the bundle layout; cp -r can drop extended
+                # attributes and break code-signing metadata.
+                /usr/bin/ditto "$SRC_APP" "$DEST_APP"
+              fi
+              chmod -R u+w "$DEST_APP"
+
+              # The default bundle id and name keep the Dev app separate from
+              # the release app; override them for other copies.
+              /usr/bin/plutil -replace CFBundleIdentifier -string "$BUNDLE_ID" \
+                "$DEST_APP/Contents/Info.plist"
+              /usr/bin/plutil -replace CFBundleName -string "$APP_NAME" \
+                "$DEST_APP/Contents/Info.plist"
+              /usr/bin/plutil -replace CFBundleDisplayName -string "$APP_NAME" \
+                "$DEST_APP/Contents/Info.plist"
+
+              echo "wrap-nix-app: signing with $SIGN_IDENTITY"
+              /usr/bin/codesign --force --sign "$SIGN_IDENTITY" \
+                "$DEST_APP/Contents/Frameworks/libOmniWMNowPlaying.dylib"
+              /usr/bin/codesign --force --sign "$SIGN_IDENTITY" \
+                "$DEST_APP/Contents/MacOS/omniwmctl"
+              /usr/bin/codesign --force --entitlements "$ENTITLEMENTS" \
+                --sign "$SIGN_IDENTITY" "$DEST_APP/Contents/MacOS/OmniWM"
+              /usr/bin/codesign --force --entitlements "$ENTITLEMENTS" \
+                --sign "$SIGN_IDENTITY" "$DEST_APP"
+
+              /usr/bin/codesign --verify --deep --strict "$DEST_APP"
+              echo "wrap-nix-app: installed $DEST_APP"
+            '';
+          };
+
+          # One-time host setup for `wrap-nix-app`: create the self-signed
+          # "OmniWM Dev" code-signing certificate in the login keychain, trust
+          # it for code signing and let codesign use its key without a GUI
+          # prompt. Keychain access is why this cannot be a Nix build step.
+          setup-signing-cert = pkgs.writeShellApplication {
+            name = "setup-signing-cert";
+            runtimeInputs = with pkgs; [
+              coreutils
+              gnugrep
+              openssl
+            ];
+            text = ''
+              # Usage:
+              #   nix run .#setup-signing-cert
+              #
+              # Environment:
+              #   OMNIWM_SIGNING_IDENTITY: certificate name, default OmniWM Dev
+              #   OMNIWM_KEYCHAIN: target keychain, default login keychain
+              #   OMNIWM_CERT_DAYS: validity in days, default 3650
+              #   OMNIWM_KEYCHAIN_PASSWORD: keychain password, prompt if unset
+
+              IDENTITY="''${OMNIWM_SIGNING_IDENTITY:-OmniWM Dev}"
+              KEYCHAIN="''${OMNIWM_KEYCHAIN:-$(security login-keychain | tr -d ' "')}"
+              CERT_DAYS="''${OMNIWM_CERT_DAYS:-3650}"
+
+              fail() {
+                echo "setup-signing-cert: $*" >&2
+                exit 1
+              }
+
+              [ -f "$KEYCHAIN" ] || fail "keychain not found: $KEYCHAIN"
+              identities="$(security find-identity -p codesigning "$KEYCHAIN" 2>/dev/null || true)"
+              if grep -qF "$IDENTITY" <<<"$identities"; then
+                fail "identity '$IDENTITY' already exists in $KEYCHAIN; delete it first with: security delete-identity -c '$IDENTITY' '$KEYCHAIN'"
+              fi
+
+              if [ -z "''${OMNIWM_KEYCHAIN_PASSWORD:-}" ]; then
+                [ -t 0 ] || fail "set OMNIWM_KEYCHAIN_PASSWORD when not running interactively"
+                if ! read -r -s -p "keychain password: " OMNIWM_KEYCHAIN_PASSWORD; then
+                  echo
+                  fail "could not read the keychain password"
+                fi
+                echo
+              fi
+
+              TMP="$(mktemp -d)"
+              trap 'rm -rf "$TMP"' EXIT
+              P12_PASS="$(openssl rand -hex 16)"
+
+              openssl req -x509 -newkey rsa:2048 -noenc \
+                -keyout "$TMP/key.pem" -out "$TMP/cert.pem" -days "$CERT_DAYS" \
+                -subj "/CN=$IDENTITY" \
+                -addext "keyUsage=critical,digitalSignature" \
+                -addext "extendedKeyUsage=critical,codeSigning"
+
+              # macOS `security import` rejects OpenSSL 3's default PKCS#12
+              # algorithms, so export with the legacy ciphers.
+              openssl pkcs12 -export -legacy -out "$TMP/id.p12" \
+                -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
+                -passout "pass:$P12_PASS"
+
+              security import "$TMP/id.p12" -k "$KEYCHAIN" -P "$P12_PASS" -T /usr/bin/codesign
+              security add-trusted-cert -d -r trustRoot -p codeSign \
+                -k "$KEYCHAIN" "$TMP/cert.pem"
+              security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+                -k "$OMNIWM_KEYCHAIN_PASSWORD" "$KEYCHAIN"
+
+              identities="$(security find-identity -v -p codesigning "$KEYCHAIN")"
+              grep -qF "$IDENTITY" <<<"$identities" || fail "identity '$IDENTITY' was not created"
+              echo "setup-signing-cert: created '$IDENTITY' in $KEYCHAIN"
+            '';
+          };
         in
         {
           default = app;
           inherit
             bare
             app
+            wrap-nix-app
+            setup-signing-cert
             ;
         };
     };
